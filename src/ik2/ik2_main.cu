@@ -213,6 +213,14 @@ struct Config {
     float eps, route_scale, qk_clip, rel_clip, alpha, n_floor, gate_cap, up_cap, logit_cap;
     std::vector<bool> sliding;   // by layer
 };
+// LoopCD hidden mode (arXiv:2610.02185). `ref_pass` is 1-indexed and must name a pass before the
+// checkpoint's last one. `hidden` extrapolates the reference state before the coda, with no extra cache.
+struct LoopCd {
+    bool on = false;
+    int ref_pass = 1;
+    float omega = 0.3f;
+};
+LoopCd g_loopcd;
 
 // a dense matrix as the GGUF holds it, in VRAM: its blocks [N][K]
 struct Mat {
@@ -1353,6 +1361,7 @@ struct Work {
     // blocks it added after its first, then its final stream); a layer's four messages (q's, k's, v's, the MoE's);
     // its three attention inputs before the messages.
     float *lp_pre = nullptr, *lp_bank = nullptr, *lp_msg = nullptr, *lp_in = nullptr;
+    float *lp_ref_h = nullptr, *lp_ref_bank = nullptr;   // LoopCD reference pass: final stream + bank
     float* lp_msg_all = nullptr;   // a token's messages of a pass, every core layer's ([n_core][4][C]): one launch a pass
     float* lp_g = nullptr;   // the message gates' scratch [3][Tm][2 rank + 2]
     float *lp_a = nullptr, *lp_f = nullptr;   // ... of a chunk's: [3][Tm][rank] and [2][Tm][C]
@@ -1364,6 +1373,18 @@ struct Work {
     int rg_slots = 0, rg_groups = 0;
     size_t rg_bytes = 0;
 };
+// LoopCD hidden: cur = cur + omega * (cur - ref), in F32 on the device stream.
+__global__ void loopcd_extrapolate_kernel(float* cur, const float* ref, size_t n, float omega) {
+    size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) cur[i] += omega * (cur[i] - ref[i]);
+}
+static void loopcd_apply(float* cur, const float* ref, size_t n, float omega, cudaStream_t s) {
+    if (!g_loopcd.on || n == 0 || omega == 0.0f) return;
+    const int threads = 256;
+    const int blocks = (int) ((n + (size_t) threads - 1) / (size_t) threads);
+    loopcd_extrapolate_kernel<<<blocks, threads, 0, s>>>(cur, ref, n, omega);
+    CU(cudaGetLastError());
+}
 
 // --serve: SIGUSR1 asks the request running to stop (its client went away) at its next token or prompt chunk
 volatile std::sig_atomic_t g_cancel = 0;
@@ -3232,6 +3253,13 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
     for (int vis = 0; vis < c.n_visit; ++vis) {
         const int l = M.V[vis].l;
         Layer& Ly = bind_visit(M, vis);
+        if (g_loopcd.on && vis > 0 && M.V[vis - 1].pass == c.n_pass - 1 && M.V[vis - 1].l == c.core1 - 1 &&
+            M.V[vis].pass == 0 && M.V[vis].l == c.core1) {
+            loopcd_apply(W.h, W.lp_ref_h, (size_t) C, g_loopcd.omega, g_s);
+            int k = 0;
+            for (int i = nb_pre + 1; i < nb; ++i, ++k)
+                loopcd_apply(blk(i), W.lp_ref_bank + (size_t) k * C, (size_t) C, g_loopcd.omega, g_s);
+        }
         // a looped core's passes (as forward()'s)
         const float* msg = nullptr;
         if (c.n_pass > 1 && l == c.core0) {
@@ -3239,6 +3267,13 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 nb_pre = nb;
                 CU(cudaMemcpyAsync(W.lp_pre, W.h, Cb, cudaMemcpyDeviceToDevice, g_s));
             } else {
+            if (g_loopcd.on && M.V[vis].pass == g_loopcd.ref_pass) {
+                CU(cudaMemcpyAsync(W.lp_ref_h, W.h, Cb, cudaMemcpyDeviceToDevice, g_s));
+                int k = 0;
+                for (int i = nb_pre + 1; i < nb; ++i, ++k)
+                    CU(cudaMemcpyAsync(W.lp_ref_bank + (size_t) k * C, blk(i), Cb, cudaMemcpyDeviceToDevice, g_s));
+                CU(cudaMemcpyAsync(W.lp_ref_bank + (size_t) k * C, W.h, Cb, cudaMemcpyDeviceToDevice, g_s));
+            }
                 n_bank = 0;
                 for (int i = nb_pre + 1; i < nb; ++i, ++n_bank)
                     CU(cudaMemcpyAsync(W.lp_bank + (size_t) n_bank * C, blk(i), Cb, cudaMemcpyDeviceToDevice, g_s));
@@ -4358,12 +4393,26 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
     for (int vis = 0; vis < c.n_visit; ++vis) {
         const int l = M.V[vis].l;
         Layer& Ly = bind_visit(M, vis);
+        if (g_loopcd.on && vis > 0 && M.V[vis - 1].pass == c.n_pass - 1 && M.V[vis - 1].l == c.core1 - 1 &&
+            M.V[vis].pass == 0 && M.V[vis].l == c.core1) {
+            loopcd_apply(W.h, W.lp_ref_h, TC, g_loopcd.omega, g_s);
+            int k = 0;
+            for (int i = nb_pre + 1; i < nb; ++i, ++k)
+                loopcd_apply(blk(i), W.lp_ref_bank + (size_t) k * TC, TC, g_loopcd.omega, g_s);
+        }
         const float* msg = nullptr;
         if (c.n_pass > 1 && l == c.core0) {
             if (M.V[vis].pass == 0) {
                 nb_pre = nb;
                 CU(cudaMemcpyAsync(W.lp_pre, W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
             } else {
+            if (g_loopcd.on && M.V[vis].pass == g_loopcd.ref_pass) {
+                CU(cudaMemcpyAsync(W.lp_ref_h, W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
+                int k = 0;
+                for (int i = nb_pre + 1; i < nb; ++i, ++k)
+                    CU(cudaMemcpyAsync(W.lp_ref_bank + (size_t) k * TC, blk(i), TCb, cudaMemcpyDeviceToDevice, g_s));
+                CU(cudaMemcpyAsync(W.lp_ref_bank + (size_t) k * TC, W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
+            }
                 n_bank = 0;
                 for (int i = nb_pre + 1; i < nb; ++i, ++n_bank)
                     CU(cudaMemcpyAsync(W.lp_bank + (size_t) n_bank * TC, blk(i), TCb, cudaMemcpyDeviceToDevice, g_s));
@@ -4928,12 +4977,26 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
     for (int vis = 0; vis < c.n_visit; ++vis) {
         const int l = M.V[vis].l;
         Layer& Ly = bind_visit(M, vis);
+        if (g_loopcd.on && vis > 0 && M.V[vis - 1].pass == c.n_pass - 1 && M.V[vis - 1].l == c.core1 - 1 &&
+            M.V[vis].pass == 0 && M.V[vis].l == c.core1) {
+            loopcd_apply(W.h, W.lp_ref_h, TC, g_loopcd.omega, g_s);
+            int k = 0;
+            for (int i = nb_pre + 1; i < nb; ++i, ++k)
+                loopcd_apply(blk(i), W.lp_ref_bank + (size_t) k * TC, TC, g_loopcd.omega, g_s);
+        }
         const float* msg = nullptr;
         if (c.n_pass > 1 && l == c.core0) {
             if (M.V[vis].pass == 0) {
                 nb_pre = nb;
                 CU(cudaMemcpyAsync(W.lp_pre, W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
             } else {
+            if (g_loopcd.on && M.V[vis].pass == g_loopcd.ref_pass) {
+                CU(cudaMemcpyAsync(W.lp_ref_h, W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
+                int k = 0;
+                for (int i = nb_pre + 1; i < nb; ++i, ++k)
+                    CU(cudaMemcpyAsync(W.lp_ref_bank + (size_t) k * TC, blk(i), TCb, cudaMemcpyDeviceToDevice, g_s));
+                CU(cudaMemcpyAsync(W.lp_ref_bank + (size_t) k * TC, W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
+            }
                 n_bank = 0;
                 for (int i = nb_pre + 1; i < nb; ++i, ++n_bank)
                     CU(cudaMemcpyAsync(W.lp_bank + (size_t) n_bank * TC, blk(i), TCb, cudaMemcpyDeviceToDevice, g_s));
@@ -5806,6 +5869,13 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             Wp = &dev_work(g_cur);
             ECp = &dev_cache(g_cur);
         }
+        if (g_loopcd.on && vis > 0 && M.V[vis - 1].pass == c.n_pass - 1 && M.V[vis - 1].l == c.core1 - 1 &&
+            M.V[vis].pass == 0 && M.V[vis].l == c.core1) {
+            loopcd_apply(W.h, W.lp_ref_h, TC, g_loopcd.omega, g_s);
+            int k = 0;
+            for (int i = nb_pre + 1; i < nb; ++i, ++k)
+                loopcd_apply(blk(i), W.lp_ref_bank + (size_t) k * TC, TC, g_loopcd.omega, g_s);
+        }
         g_pf.start();
         // A looped core.  Its first pass: the stream it is given is kept.  A later pass starts again from that stream
         // and the blocks before the core, and reads the pass before through messages: that pass's bank is the blocks
@@ -5816,6 +5886,13 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 nb_pre = nb;
                 CU(cudaMemcpyAsync(W.lp_pre, W.h, TC * 4, cudaMemcpyDeviceToDevice, g_s));
             } else {
+            if (g_loopcd.on && M.V[vis].pass == g_loopcd.ref_pass) {
+                CU(cudaMemcpyAsync(W.lp_ref_h, W.h, TC * 4, cudaMemcpyDeviceToDevice, g_s));
+                int k = 0;
+                for (int i = nb_pre + 1; i < nb; ++i, ++k)
+                    CU(cudaMemcpyAsync(W.lp_ref_bank + (size_t) k * TC, blk(i), TC * 4, cudaMemcpyDeviceToDevice, g_s));
+                CU(cudaMemcpyAsync(W.lp_ref_bank + (size_t) k * TC, W.h, TC * 4, cudaMemcpyDeviceToDevice, g_s));
+            }
                 n_bank = 0;
                 for (int i = nb_pre + 1; i < nb; ++i, ++n_bank)
                     CU(cudaMemcpyAsync(W.lp_bank + (size_t) n_bank * TC, blk(i), TC * 4, cudaMemcpyDeviceToDevice, g_s));
@@ -7056,6 +7133,19 @@ int main(int argc, char** argv) {
         else if (a == "--threads") threads = std::atoi(next().c_str());
         else if (a == "--gpus") n_gpu = std::atoi(next().c_str());
         else if (a == "--draft") draft_path = next();
+        else if (a == "--loopcd") {   // hidden-state LoopCD; off (default) serves the checkpoint's bytes
+            const std::string v = next();
+            if (v != "off" && v != "hidden") die("--loopcd: off or hidden");
+            g_loopcd.on = v == "hidden";
+        }
+        else if (a == "--loopcd-omega") {
+            g_loopcd.omega = (float) std::atof(next().c_str());
+            if (!(g_loopcd.omega >= 0.0f && g_loopcd.omega <= 4.0f)) die("--loopcd-omega: 0..4");
+        }
+        else if (a == "--loopcd-ref-pass") {
+            g_loopcd.ref_pass = std::atoi(next().c_str());
+            if (g_loopcd.ref_pass < 1 || g_loopcd.ref_pass > 16) die("--loopcd-ref-pass: 1..16");
+        }
         else if (a == "--serve") serve = true;
         else if (a == "--serve-ik2") serve = true, serve_maya = false;
         else if (a == "--eos") {
@@ -7102,6 +7192,19 @@ int main(int argc, char** argv) {
         else die("unknown argument " + a);
     }
     g_depth = getenv("IK2_DEPTH") ? std::max(0, std::atoi(getenv("IK2_DEPTH"))) : 0;   // (tests: a long context's speed without its prompt)
+    if (const char* v = getenv("IK2_LOOPCD")) {
+        const std::string s(v);
+        if (s == "hidden") g_loopcd.on = true;
+        else if (s != "off" && s != "0") die("IK2_LOOPCD: off or hidden");
+    }
+    if (const char* v = getenv("IK2_LOOPCD_OMEGA")) {
+        g_loopcd.omega = (float) std::atof(v);
+        if (!(g_loopcd.omega >= 0.0f && g_loopcd.omega <= 4.0f)) die("IK2_LOOPCD_OMEGA: 0..4");
+    }
+    if (const char* v = getenv("IK2_LOOPCD_REF_PASS")) {
+        g_loopcd.ref_pass = std::atoi(v);
+        if (g_loopcd.ref_pass < 1 || g_loopcd.ref_pass > 16) die("IK2_LOOPCD_REF_PASS: 1..16");
+    }
     if (const char* pt = getenv("IK2_DRAFT_PART"); pt && *pt && serve) {   // (a first start's measurement run)
         g_part = std::string(pt) == "draft" ? 1 : std::string(pt) == "plain" ? 2 : 0;
         const std::string pf = draft_part_file();
@@ -7317,6 +7420,12 @@ int main(int argc, char** argv) {
                     c.core1 - 1, c.n_pass, c.n_visit, c.rank);
         // if (n_gpu != 1) die("a looped model: one GPU so far (--gpus 1)");
         if (!draft_path.empty() && (c.C != 2304 || c.n_visit != 48)) die("--draft: a looped model other than Inkling-2-Mini");
+        if (g_loopcd.on) {
+            if (g_loopcd.ref_pass >= c.n_pass)
+                die("LoopCD ref_pass must be before the checkpoint's last pass");
+            std::printf("loopcd: hidden omega=%.3f ref_pass=%d of %d passes\n", g_loopcd.omega, g_loopcd.ref_pass,
+                        c.n_pass);
+        }
     }
     if (getenv("IK2_POP_OUT")) g_pop.assign((size_t) c.n_layer * c.E, 0), g_pop_E = c.E;
     g_tp_F = c.F, g_tp_C = c.C;
@@ -8515,6 +8624,10 @@ int main(int argc, char** argv) {
     if (c.n_pass > 1) {
         W.lp_pre = dalloc<float>(Tm * C);
         W.lp_bank = dalloc<float>((size_t) (n_core / c.block) * Tm * C);   // (the pass's blocks after its first, its final stream)
+        if (g_loopcd.on) {
+            W.lp_ref_h = dalloc<float>(Tm * C);
+            W.lp_ref_bank = dalloc<float>((size_t) (n_core / c.block) * Tm * C);
+        }
         W.lp_msg = dalloc<float>(4 * Tm * C);
         W.lp_msg_all = dalloc<float>((size_t) (c.core1 - c.core0) * 4 * C);
         W.lp_in = dalloc<float>(3 * Tm * C);
